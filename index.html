@@ -1,0 +1,308 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, onSnapshot, query, addDoc, serverTimestamp } from 'firebase/firestore';
+import { User, Shield, Users, Bell, Camera, CreditCard, History, Phone, AlertTriangle, Wifi, Copy, Check } from 'lucide-react';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'qr-id-community-v1';
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [tab, setTab] = useState('issue'); 
+  const [idType, setIdType] = useState('notify'); // 'notify', 'community', 'call', 'wifi'
+  const [name, setName] = useState('');
+  const [role, setRole] = useState('');
+  const [wifiSsid, setWifiSsid] = useState('');
+  const [wifiPass, setWifiPass] = useState('');
+  const [issuedId, setIssuedId] = useState(null);
+  const [logs, setLogs] = useState([]);
+  const [residents, setResidents] = useState([]);
+  const [scanning, setScanning] = useState(false);
+  const [lastScanResult, setLastScanResult] = useState(null);
+  const [emergencyActive, setEmergencyActive] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const videoRef = useRef(null);
+  const canvasRef = useRef(document.createElement('canvas'));
+  const alarmAudio = useRef(new Audio('https://assets.mixkit.co/active_storage/sfx/951/951-preview.mp3'));
+
+  useEffect(() => {
+    const initAuth = async () => {
+      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+        await signInWithCustomToken(auth, __initial_auth_token);
+      } else {
+        await signInAnonymously(auth);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const logsCol = collection(db, 'artifacts', appId, 'public', 'data', 'access_logs');
+    const unsubLogs = onSnapshot(logsCol, (snapshot) => {
+      const docs = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      setLogs(docs.sort((a, b) => (b.timestamp?.seconds || 0) - (a.timestamp?.seconds || 0)));
+    }, (err) => console.error(err));
+
+    const residentsCol = collection(db, 'artifacts', appId, 'public', 'data', 'residents');
+    const unsubResidents = onSnapshot(residentsCol, (snapshot) => {
+      setResidents(snapshot.docs.map(d => d.data()));
+    }, (err) => console.error(err));
+
+    return () => { unsubLogs(); unsubResidents(); };
+  }, [user]);
+
+  const generateID = () => {
+    if (!name || !role) return;
+    const uid = 'ID-' + Math.random().toString(36).substr(2, 9).toUpperCase();
+    let payloadObj = { n: name, r: role, u: uid, t: idType };
+    
+    if (idType === 'wifi') {
+      payloadObj.ssid = wifiSsid;
+      payloadObj.pass = wifiPass;
+    }
+
+    setIssuedId({ payload: JSON.stringify(payloadObj), name, role, uid, type: idType, ssid: wifiSsid });
+    setName('');
+    setRole('');
+    setWifiSsid('');
+    setWifiPass('');
+  };
+
+  useEffect(() => {
+    let animationFrame;
+    if (scanning && videoRef.current) {
+      const startCamera = async () => {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+          videoRef.current.srcObject = stream;
+          videoRef.current.play();
+          const tick = () => {
+            if (videoRef.current?.readyState === videoRef.current?.HAVE_ENOUGH_DATA) {
+              const canvas = canvasRef.current;
+              canvas.width = videoRef.current.videoWidth;
+              canvas.height = videoRef.current.videoHeight;
+              const ctx = canvas.getContext('2d');
+              ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+              const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+              if (window.jsQR) {
+                const code = window.jsQR(imageData.data, imageData.width, imageData.height);
+                if (code) handleScanSuccess(code.data);
+              }
+            }
+            animationFrame = requestAnimationFrame(tick);
+          };
+          tick();
+        } catch (e) { setScanning(false); }
+      };
+      startCamera();
+    }
+    return () => {
+      cancelAnimationFrame(animationFrame);
+      if (videoRef.current?.srcObject) {
+        videoRef.current.srcObject.getTracks().forEach(t => t.stop());
+      }
+    };
+  }, [scanning]);
+
+  const handleScanSuccess = async (data) => {
+    setScanning(false);
+    try {
+      const decoded = JSON.parse(data);
+      setLastScanResult(decoded);
+
+      if (decoded.t === 'notify') {
+        new Audio('https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3').play().catch(() => {});
+      }
+      if (decoded.t === 'call') {
+        setEmergencyActive(true);
+        alarmAudio.current.loop = true;
+        alarmAudio.current.play().catch(() => {});
+      }
+      if (decoded.t === 'community' && user) {
+        const residentsCol = collection(db, 'artifacts', appId, 'public', 'data', 'residents');
+        await addDoc(residentsCol, { name: decoded.n, role: decoded.r, uid: decoded.u, joinedAt: serverTimestamp() });
+      }
+      if (user) {
+        const logsCol = collection(db, 'artifacts', appId, 'public', 'data', 'access_logs');
+        await addDoc(logsCol, { name: decoded.n, type: decoded.t, timestamp: serverTimestamp() });
+      }
+    } catch (e) { console.error("Invalid QR", e); }
+  };
+
+  const copyWifi = (text) => {
+    document.execCommand('copy'); // Fallback for iFrame
+    const tempInput = document.createElement('input');
+    tempInput.value = text;
+    document.body.appendChild(tempInput);
+    tempInput.select();
+    document.execCommand('copy');
+    document.body.removeChild(tempInput);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 font-sans pb-20">
+      {emergencyActive && (
+        <div className="fixed inset-0 z-[100] bg-red-600 flex flex-col items-center justify-center p-6 text-white animate-pulse text-center">
+          <AlertTriangle size={80} className="mb-4" />
+          <h1 className="text-4xl font-black mb-2 uppercase tracking-tighter">Emergency Call</h1>
+          <p className="text-xl mb-8 opacity-90">{lastScanResult?.n} is requesting an immediate response.</p>
+          <div className="flex flex-col w-full gap-4 max-w-xs">
+            <a href="tel:911" className="bg-white text-red-600 py-4 rounded-2xl flex items-center justify-center gap-3 font-bold text-xl shadow-2xl">
+              <Phone fill="currentColor" /> Call Emergency
+            </a>
+            <button onClick={() => { setEmergencyActive(false); alarmAudio.current.pause(); alarmAudio.current.currentTime = 0; setLastScanResult(null); }} className="bg-black/20 backdrop-blur-md border border-white/30 py-4 rounded-2xl font-bold">Dismiss Alarm</button>
+          </div>
+        </div>
+      )}
+
+      <nav className="bg-white border-b sticky top-0 z-50">
+        <div className="max-w-md mx-auto px-4 py-3 flex justify-between items-center">
+          <div className="flex items-center gap-2 font-bold text-indigo-600"><Shield size={24} /><span>ID Portal</span></div>
+        </div>
+      </nav>
+
+      <main className="max-w-md mx-auto p-4 space-y-6">
+        <div className="flex bg-slate-200 p-1 rounded-xl">
+          {['issue', 'scanner', 'community'].map((t) => (
+            <button key={t} onClick={() => {setTab(t); setLastScanResult(null);}} className={`flex-1 flex flex-col items-center py-2 rounded-lg transition-all ${tab === t ? 'bg-white shadow-sm text-indigo-600' : 'text-slate-500'}`}>
+              {t === 'issue' && <CreditCard size={20} />}
+              {t === 'scanner' && <Camera size={20} />}
+              {t === 'community' && <Users size={20} />}
+              <span className="text-[10px] mt-1 font-bold uppercase">{t}</span>
+            </button>
+          ))}
+        </div>
+
+        {tab === 'issue' && (
+          <div className="space-y-4 animate-in fade-in duration-500">
+            <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+              <h2 className="text-lg font-bold mb-4">Issue New Digital ID</h2>
+              <div className="grid grid-cols-4 gap-2 mb-4">
+                {[
+                  { id: 'notify', icon: <Bell size={16} />, label: 'Notify' },
+                  { id: 'community', icon: <Users size={16} />, label: 'Group' },
+                  { id: 'call', icon: <Phone size={16} />, label: 'Call' },
+                  { id: 'wifi', icon: <Wifi size={16} />, label: 'WiFi' }
+                ].map(type => (
+                  <button key={type.id} onClick={() => setIdType(type.id)} className={`p-2 rounded-xl border-2 flex flex-col items-center gap-1 transition-all ${idType === type.id ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : 'border-slate-100 bg-slate-50 opacity-60'}`}>
+                    {type.icon}<span className="text-[9px] font-bold">{type.label}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="space-y-3">
+                <input value={name} onChange={e => setName(e.target.value)} placeholder="Full Name" className="w-full px-4 py-3 rounded-xl border bg-slate-50 outline-none" />
+                <input value={role} onChange={e => setRole(e.target.value)} placeholder="Role" className="w-full px-4 py-3 rounded-xl border bg-slate-50 outline-none" />
+                {idType === 'wifi' && (
+                  <div className="p-3 bg-blue-50 rounded-xl space-y-2 border border-blue-100">
+                    <input value={wifiSsid} onChange={e => setWifiSsid(e.target.value)} placeholder="WiFi SSID (Name)" className="w-full px-3 py-2 text-sm rounded-lg border bg-white outline-none" />
+                    <input value={wifiPass} type="password" onChange={e => setWifiPass(e.target.value)} placeholder="WiFi Password" className="w-full px-3 py-2 text-sm rounded-lg border bg-white outline-none" />
+                  </div>
+                )}
+                <button onClick={generateID} className="w-full py-4 bg-indigo-600 text-white font-bold rounded-xl shadow-lg">Generate ID</button>
+              </div>
+            </div>
+
+            {issuedId && (
+              <div className={`p-6 rounded-3xl text-white shadow-2xl relative overflow-hidden transition-colors ${issuedId.type === 'call' ? 'bg-red-600' : issuedId.type === 'wifi' ? 'bg-blue-600' : 'bg-gradient-to-br from-indigo-600 to-purple-700'}`}>
+                <div className="relative z-10 flex flex-col items-center">
+                   <div className="w-16 h-16 bg-white/20 rounded-full flex items-center justify-center backdrop-blur-md mb-3"><User size={32} /></div>
+                   <h3 className="text-2xl font-black">{issuedId.name}</h3>
+                   <p className="text-xs font-bold tracking-[0.2em] uppercase opacity-70 mb-4">{issuedId.role}</p>
+                   <div className="bg-white p-3 rounded-2xl mb-4">
+                      <img src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(issuedId.payload)}`} alt="QR ID" className="w-32 h-32" />
+                   </div>
+                   <div className="text-[10px] font-mono bg-black/20 px-3 py-1 rounded-full uppercase flex items-center gap-1">
+                     {issuedId.type === 'wifi' && <Wifi size={10} />} {issuedId.type} ID
+                   </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'scanner' && (
+          <div className="space-y-4 animate-in slide-in-from-bottom-4">
+             <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                <h2 className="text-lg font-bold mb-4">Scanner</h2>
+                <div className="relative aspect-square bg-black rounded-2xl overflow-hidden border-4 border-slate-900">
+                   {!scanning ? (
+                     <button onClick={() => setScanning(true)} className="h-full w-full flex flex-col items-center justify-center text-slate-400 gap-2"><Camera size={48} /><span className="font-bold">Start Station</span></button>
+                   ) : (
+                     <video ref={videoRef} className="w-full h-full object-cover" />
+                   )}
+                </div>
+
+                {lastScanResult && (
+                  <div className="mt-4 p-4 rounded-xl animate-in zoom-in bg-slate-50 border">
+                    <div className="flex justify-between items-start mb-2">
+                      <div>
+                        <div className="font-bold text-lg">{lastScanResult.n}</div>
+                        <div className="text-xs text-slate-500 uppercase font-bold">{lastScanResult.r}</div>
+                      </div>
+                      <div className={`px-2 py-1 rounded-md text-[10px] font-bold text-white ${lastScanResult.t === 'wifi' ? 'bg-blue-500' : 'bg-indigo-500'}`}>{lastScanResult.t.toUpperCase()}</div>
+                    </div>
+                    
+                    {lastScanResult.t === 'wifi' && (
+                      <div className="mt-3 p-3 bg-blue-50 rounded-lg border border-blue-100">
+                         <div className="text-[10px] text-blue-600 font-bold uppercase mb-1">Nearby WiFi Details</div>
+                         <div className="flex justify-between items-center mb-2">
+                           <span className="text-sm font-mono text-slate-700">SSID: {lastScanResult.ssid}</span>
+                         </div>
+                         <button 
+                           onClick={() => copyWifi(lastScanResult.pass)}
+                           className="w-full py-2 bg-blue-600 text-white rounded-lg text-sm font-bold flex items-center justify-center gap-2 active:scale-95 transition-transform"
+                         >
+                           {copied ? <Check size={16} /> : <Copy size={16} />}
+                           {copied ? 'Password Copied!' : 'Copy Password'}
+                         </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+             </div>
+
+             <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
+                <div className="flex items-center gap-2 mb-4 font-bold text-slate-400 text-xs"><History size={14} /><span>ACTIVITY LOG</span></div>
+                <div className="space-y-2">
+                  {logs.slice(0, 5).map(log => (
+                    <div key={log.id} className="flex justify-between items-center p-3 bg-slate-50 rounded-lg text-sm">
+                       <div><div className="font-bold">{log.name}</div><div className={`text-[9px] font-bold ${log.type === 'wifi' ? 'text-blue-500' : 'text-indigo-500'}`}>{log.type}</div></div>
+                       <div className="text-[10px] text-slate-400">{log.timestamp?.seconds ? new Date(log.timestamp.seconds * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : 'Now'}</div>
+                    </div>
+                  ))}
+                </div>
+             </div>
+          </div>
+        )}
+
+        {tab === 'community' && (
+          <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 min-h-[300px]">
+             <h2 className="text-lg font-bold mb-6">Directory</h2>
+             <div className="grid grid-cols-2 gap-3">
+               {residents.map((r, i) => (
+                 <div key={i} className="bg-slate-50 p-4 rounded-2xl text-center border">
+                    <div className="w-10 h-10 bg-indigo-100 text-indigo-600 rounded-full flex items-center justify-center mx-auto mb-2 font-bold">{r.name[0]}</div>
+                    <div className="text-sm font-bold truncate">{r.name}</div>
+                    <div className="text-[9px] text-slate-400 uppercase">{r.role}</div>
+                 </div>
+               ))}
+             </div>
+          </div>
+        )}
+      </main>
+      <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+    </div>
+  );
+}
+
